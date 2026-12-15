@@ -1,4 +1,10 @@
-"""Skrypt automatyzujacy testy wydajnosciowe programu src/main.exe dla metody prostokatow PI."""
+##
+# @file benchmark.py
+# @brief Skrypt automatyzujący testy wydajnościowe programu C++ (src/main.exe) oraz generujący wykres wydajności.
+# @details Skrypt uruchamia aplikację wielowątkową dla 3 wartości podprzedziałów (10^8, 10^9, 3*10^9)
+#          oraz liczby wątków od 1 do 50 (łącznie 150 uruchomień), zapisuje wyniki do pliku CSV
+#          i generuje wykres liniowy przy użyciu biblioteki Matplotlib.
+##
 
 from __future__ import annotations
 
@@ -10,13 +16,27 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 
-
+## @brief Badane liczby podprzedziałów całkowania.
 INTERVAL_VALUES: tuple[int, ...] = (100_000_000, 1_000_000_000, 3_000_000_000)
+
+## @brief Zakres testowanej liczby wątków roboczych (od 1 do 50).
 THREAD_COUNTS: range = range(1, 51)
+
+## @brief Wyrażenie regularne do wyodrębniania przybliżonej wartości liczby PI ze strumienia stdout.
 PI_PATTERN: re.Pattern[str] = re.compile(r"^Przyblizona wartosc PI:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$")
+
+## @brief Prefiks wiersza zawierającego czas obliczeń w sekundach.
 TIME_PREFIX: str = "Czas obliczen (s):"
 
 
+##
+# @brief Parsuje standardowe wyjście programu C++ w celu odczytania wartości PI oraz czasu obliczeń.
+# @param stdout Tekst wypisany przez program C++ na standardowe wyjście.
+# @param num_intervals Liczba podprzedziałów użyta w danym uruchomieniu (do komunikatów błędów).
+# @param num_threads Liczba wątków użyta w danym uruchomieniu (do komunikatów błędów).
+# @return Krotka (pi_value, elapsed_time) zawierająca obliczone przybliżenie PI oraz czas w sekundach.
+# @throws ValueError Jeśli nie uda się odnaleźć lub sparsować wymaganych wartości w wyjściu programu.
+##
 def parse_program_output(stdout: str, num_intervals: int, num_threads: int) -> tuple[float, float]:
     """Wyciaga przyblizona wartosc PI oraz czas obliczen ze standardowego wyjscia programu."""
     pi_value: float | None = None
@@ -40,6 +60,13 @@ def parse_program_output(stdout: str, num_intervals: int, num_threads: int) -> t
     return pi_value, elapsed_time
 
 
+##
+# @brief Uruchamia serię 150 testów wydajnościowych i zapisuje surowe wyniki do pliku CSV.
+# @param exe_path Ścieżka do pliku wykonywalnego programu C++ (src/main.exe).
+# @param csv_path Ścieżka docelowa pliku CSV z wynikami pomiarów.
+# @return Słownik mapujący liczbę podprzedziałów na listę krotek (liczba_watkow, czas_obliczen_s).
+# @throws RuntimeError Jeśli program C++ zakończy się niezerowym kodem wyjścia.
+##
 def run_benchmarks(exe_path: Path, csv_path: Path) -> dict[int, list[tuple[int, float]]]:
     """Uruchamia testy wydajnosciowe (150 przebiegow) i zapisuje wyniki do pliku CSV."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +115,11 @@ def run_benchmarks(exe_path: Path, csv_path: Path) -> dict[int, list[tuple[int, 
     return series_by_intervals
 
 
+##
+# @brief Generuje i zapisuje wykres liniowy zależności czasu obliczeń od liczby wątków.
+# @param series_by_intervals Słownik z zebranymi wynikami pomiarów dla poszczególnych serii.
+# @param chart_path Ścieżka docelowa pliku graficznego PNG z wykresem.
+##
 def generate_chart(series_by_intervals: dict[int, list[tuple[int, float]]], chart_path: Path) -> None:
     """Generuje i zapisuje wykres liniowy czasu obliczen w zaleznosci od liczby watkow."""
     chart_path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +151,10 @@ def generate_chart(series_by_intervals: dict[int, list[tuple[int, float]]], char
     plt.close()
 
 
+##
+# @brief Główna funkcja sterująca wykonaniem skryptu benchmarkowego.
+# @return Kod wyjścia programu (0 w przypadku powodzenia, 1 w przypadku błędu).
+##
 def main() -> int:
     """Glowny punkt wejscia skryptu benchmarkowego."""
     project_root = Path(__file__).resolve().parent.parent

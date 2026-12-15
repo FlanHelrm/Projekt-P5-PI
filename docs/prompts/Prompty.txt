@@ -1,1 +1,1809 @@
+[Gemini normalne konto.]
+
 Napisz program w języku C++ w pliku main.cpp, który oblicza przybliżoną wartość liczby PI metodą całkowania numerycznego (metoda prostokątów ze środkiem przedziału dla całki $\int_0^1 \frac{4}{1+x^2} dx$). Program powinien przyjmować dwa argumenty z wiersza poleceń: liczbę podprzedziałów (uint64_t) oraz liczbę wątków (int), wraz z pełną walidacją poprawności tych argumentów. Zrównoleglenie obliczeń zrealizuj przy użyciu biblioteki <thread> (zgodnej z POSIX) oraz wyrażeń lambda przekazywanych bezpośrednio do wątków, dbając o równomierny podział przedziałów i brak wyścigów danych (data race) poprzez zapis do lokalnych zmiennych i osobnych elementów wektora wyników cząstkowych. Do pomiaru czasu samych obliczeń równoległych użyj zegara monotonicznego std::chrono::steady_clock. Dołącz wszystkie wymagane pliki nagłówkowe (w tym <algorithm> dla std::min) oraz opisz wszystkie pliki i funkcje poprawnymi komentarzami w formacie Doxygen (/** * @brief ... */).
+
+Opd:
+
+/**
+ * @file main.cpp
+ * @brief Program obliczający przybliżoną wartość liczby PI metodą prostokątów ze środkiem przedziału z użyciem std::thread.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu uint64_t z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość uint64_t.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub powoduje przepełnienie.
+ */
+bool parse_positive_u64(const std::string& str, uint64_t& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const unsigned long long val = std::strtoull(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val == 0ULL || val > static_cast<unsigned long long>(std::numeric_limits<uint64_t>::max())) {
+        return false;
+    }
+
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu int z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość int.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub wykracza poza zakres int.
+ */
+bool parse_positive_int(const std::string& str, int& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const long val = std::strtol(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val <= 0L || val > static_cast<long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+
+    out = static_cast<int>(val);
+    return true;
+}
+
+/**
+ * @brief Wyświetla instrukcję użycia programu na standardowym wyjściu błędów.
+ *
+ * @param prog_name Nazwa programu (argv[0]).
+ */
+void print_usage(const char* prog_name) {
+    std::cerr << "Użycie: " << (prog_name ? prog_name : "program")
+              << " <liczba_podprzedzialow> <liczba_watkow>\n"
+              << "  <liczba_podprzedzialow> : dodatnia liczba całkowita (uint64_t > 0)\n"
+              << "  <liczba_watkow>         : dodatnia liczba całkowita (int > 0)\n";
+}
+
+/**
+ * @brief Główna funkcja programu realizująca walidację argumentów, obliczenia równoległe i pomiar czasu.
+ *
+ * @param argc Liczba argumentów wiersza poleceń.
+ * @param argv Tablica argumentów wiersza poleceń.
+ * @return 0 w przypadku powodzenia, wartość niezerowa w przypadku błędu argumentów.
+ */
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        std::cerr << "Błąd: wymagane są dokładnie dwa argumenty.\n";
+        print_usage(argc > 0 ? argv[0] : nullptr);
+        return 1;
+    }
+
+    uint64_t num_intervals = 0;
+    int requested_threads = 0;
+
+    if (!parse_positive_u64(argv[1], num_intervals)) {
+        std::cerr << "Błąd: niepoprawna liczba podprzedziałów '" << argv[1]
+                  << "'. Oczekiwano dodatniej liczby całkowitej (uint64_t).\n";
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (!parse_positive_int(argv[2], requested_threads)) {
+        std::cerr << "Błąd: niepoprawna liczba wątków '" << argv[2]
+                  << "'. Oczekiwano dodatniej liczby całkowitej (int).\n";
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    // Jeśli podprzedziałów jest mniej niż żądanych wątków, nie ma sensu tworzyć pustych wątków.
+    const std::size_t active_threads = static_cast<std::size_t>(
+        std::min<uint64_t>(num_intervals, static_cast<uint64_t>(requested_threads))
+    );
+
+    const double step = 1.0 / static_cast<double>(num_intervals);
+    const uint64_t base_chunk = num_intervals / static_cast<uint64_t>(active_threads);
+    const uint64_t remainder = num_intervals % static_cast<uint64_t>(active_threads);
+
+    std::vector<double> partial_sums(active_threads, 0.0);
+    std::vector<std::thread> threads;
+    threads.reserve(active_threads);
+
+    const auto start_time = std::chrono::steady_clock::now();
+
+    for (std::size_t t = 0; t < active_threads; ++t) {
+        const uint64_t t_u64 = static_cast<uint64_t>(t);
+        const uint64_t start_idx = t_u64 * base_chunk + std::min<uint64_t>(t_u64, remainder);
+        const uint64_t chunk_size = base_chunk + (t_u64 < remainder ? 1ULL : 0ULL);
+        const uint64_t end_idx = start_idx + chunk_size;
+
+        threads.emplace_back([start_idx, end_idx, step, &partial_sums, t]() {
+            double local_sum = 0.0;
+            for (uint64_t i = start_idx; i < end_idx; ++i) {
+                const double x = (static_cast<double>(i) + 0.5) * step;
+                local_sum += 4.0 / (1.0 + x * x);
+            }
+            partial_sums[t] = local_sum * step;
+        });
+    }
+
+    for (std::thread& th : threads) {
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+
+    const auto end_time = std::chrono::steady_clock::now();
+
+    double pi_approx = 0.0;
+    for (double val : partial_sums) {
+        pi_approx += val;
+    }
+
+    const std::chrono::duration<double> elapsed_seconds = end_time - start_time;
+
+    std::cout << std::setprecision(15)
+              << "Przybliżona wartość PI: " << pi_approx << "\n"
+              << "Użyta liczba wątków:    " << active_threads << "\n"
+              << "Liczba podprzedziałów:  " << num_intervals << "\n"
+              << std::setprecision(6) << std::fixed
+              << "Czas obliczeń (s):      " << elapsed_seconds.count() << "\n";
+
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+
+
+W kodzie c++ zmień polskie znaki, gdyż nie są one wyświetlane po uruchomieniu programu. (Te które opisują Doxygen zostaw)
+
+/**
+ * @file main.cpp
+ * @brief Program obliczający przybliżoną wartość liczby PI metodą prostokątów ze środkiem przedziału z użyciem std::thread.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu uint64_t z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość uint64_t.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub powoduje przepełnienie.
+ */
+bool parse_positive_u64(const std::string& str, uint64_t& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const unsigned long long val = std::strtoull(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val == 0ULL || val > static_cast<unsigned long long>(std::numeric_limits<uint64_t>::max())) {
+        return false;
+    }
+
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu int z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość int.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub wykracza poza zakres int.
+ */
+bool parse_positive_int(const std::string& str, int& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const long val = std::strtol(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val <= 0L || val > static_cast<long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+
+    out = static_cast<int>(val);
+    return true;
+}
+
+/**
+ * @brief Wyświetla instrukcję użycia programu na standardowym wyjściu błędów.
+ *
+ * @param prog_name Nazwa programu (argv[0]).
+ */
+void print_usage(const char* prog_name) {
+    std::cerr << "Uzycie: " << (prog_name ? prog_name : "program")
+              << " <liczba_podprzedzialow> <liczba_watkow>\n"
+              << "  <liczba_podprzedzialow> : dodatnia liczba calkowita (uint64_t > 0)\n"
+              << "  <liczba_watkow>         : dodatnia liczba calkowita (int > 0)\n";
+}
+
+/**
+ * @brief Główna funkcja programu realizująca walidację argumentów, obliczenia równoległe i pomiar czasu.
+ *
+ * @param argc Liczba argumentów wiersza poleceń.
+ * @param argv Tablica argumentów wiersza poleceń.
+ * @return 0 w przypadku powodzenia, wartość niezerowa w przypadku błędu argumentów.
+ */
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        std::cerr << "Blad: wymagane sa dokladnie dwa argumenty.\n";
+        print_usage(argc > 0 ? argv[0] : nullptr);
+        return 1;
+    }
+
+    uint64_t num_intervals = 0;
+    int requested_threads = 0;
+
+    if (!parse_positive_u64(argv[1], num_intervals)) {
+        std::cerr << "Blad: niepoprawna liczba podprzedzialow '" << argv[1]
+                  << "'. Oczekiwano dodatniej liczby calkowitej (uint64_t).\n";
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (!parse_positive_int(argv[2], requested_threads)) {
+        std::cerr << "Blad: niepoprawna liczba watkow '" << argv[2]
+                  << "'. Oczekiwano dodatniej liczby calkowitej (int).\n";
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    // Jesli podprzedzialow jest mniej niz zadanych watkow, nie ma sensu tworzyc pustych watkow.
+    const std::size_t active_threads = static_cast<std::size_t>(
+        std::min<uint64_t>(num_intervals, static_cast<uint64_t>(requested_threads))
+    );
+
+    const double step = 1.0 / static_cast<double>(num_intervals);
+    const uint64_t base_chunk = num_intervals / static_cast<uint64_t>(active_threads);
+    const uint64_t remainder = num_intervals % static_cast<uint64_t>(active_threads);
+
+    std::vector<double> partial_sums(active_threads, 0.0);
+    std::vector<std::thread> threads;
+    threads.reserve(active_threads);
+
+    const auto start_time = std::chrono::steady_clock::now();
+
+    for (std::size_t t = 0; t < active_threads; ++t) {
+        const uint64_t t_u64 = static_cast<uint64_t>(t);
+        const uint64_t start_idx = t_u64 * base_chunk + std::min<uint64_t>(t_u64, remainder);
+        const uint64_t chunk_size = base_chunk + (t_u64 < remainder ? 1ULL : 0ULL);
+        const uint64_t end_idx = start_idx + chunk_size;
+
+        threads.emplace_back([start_idx, end_idx, step, &partial_sums, t]() {
+            double local_sum = 0.0;
+            for (uint64_t i = start_idx; i < end_idx; ++i) {
+                const double x = (static_cast<double>(i) + 0.5) * step;
+                local_sum += 4.0 / (1.0 + x * x);
+            }
+            partial_sums[t] = local_sum * step;
+        });
+    }
+
+    for (std::thread& th : threads) {
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+
+    const auto end_time = std::chrono::steady_clock::now();
+
+    double pi_approx = 0.0;
+    for (double val : partial_sums) {
+        pi_approx += val;
+    }
+
+    const std::chrono::duration<double> elapsed_seconds = end_time - start_time;
+
+    std::cout << std::setprecision(15)
+              << "Przyblizona wartosc PI: " << pi_approx << "\n"
+              << "Uzyta liczba watkow:    " << active_threads << "\n"
+              << "Liczba podprzedzialow:  " << num_intervals << "\n"
+              << std::setprecision(6) << std::fixed
+              << "Czas obliczen (s):      " << elapsed_seconds.count() << "\n";
+
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+trzy3
+
+Zmodyfikuj powyższy program w C++ tak, aby wspierał dwa tryby wprowadzania danych wejściowych:
+1. Tryb wsadowy (CLI): jeśli użytkownik uruchomi program z dwoma argumentami wiersza poleceń (<liczba_podprzedzialow> <liczba_watkow>), program działa dokładnie tak jak dotychczas (bez interakcji z klawiaturą).
+2. Tryb interaktywny (menu): jeśli program zostanie uruchomiony bez argumentów (argc == 1), powinien wyświetlić w konsoli czytelne menu wyboru:
+- Najpierw pyta o liczbę podprzedziałów całkowania z opcjami do wyboru:
+1 -> 100 000 000
+2 -> 1 000 000 000
+3 -> 3 000 000 000
+4 -> Własna wartość (wtedy program prosi o wpisanie dowolnej dodatniej liczby całkowitej).
+- Następnie pyta o liczbę wątków z gotowymi propozycjami oraz opcją własną:
+1 -> 1 wątek
+2 -> 2 wątki
+3 -> 4 wątki
+4 -> 8 wątków
+5 -> 16 wątków
+6 -> 32 wątków
+7 -> Własna wartość (wtedy program prosi o wpisanie dowolnej dodatniej liczby wątków).
+Zadbaj o pełną walidację danych wpisywanych z klawiatury (odporność na błędne znaki lub liczby spoza zakresu) oraz zaktualizuj komentarze Doxygen dla nowych funkcji pomocniczych.
+
+
+
+
+/**
+ * @file main.cpp
+ * @brief Program obliczający przybliżoną wartość liczby PI metodą prostokątów ze środkiem przedziału z użyciem std::thread w trybie wsadowym i interaktywnym.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+/**
+ * @brief Usuwa końcowy znak powrotu karetki ('\r') z wiersza wejściowego.
+ *
+ * @param line Wiersz wejściowy do oczyszczenia.
+ */
+void strip_trailing_cr(std::string& line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu uint64_t z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość uint64_t.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub powoduje przepełnienie.
+ */
+bool parse_positive_u64(const std::string& str, uint64_t& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const unsigned long long val = std::strtoull(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val == 0ULL || val > static_cast<unsigned long long>(std::numeric_limits<uint64_t>::max())) {
+        return false;
+    }
+
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+/**
+ * @brief Parsuje napis na dodatnią liczbę całkowitą typu int z pełną walidacją.
+ *
+ * @param str Napis wejściowy do sparsowania.
+ * @param out Wynik parsowania w przypadku powodzenia.
+ * @return true Jeśli napis reprezentuje poprawną dodatnią wartość int.
+ * @return false Jeśli napis jest pusty, ujemny, zawiera niepoprawne znaki, wynosi 0 lub wykracza poza zakres int.
+ */
+bool parse_positive_int(const std::string& str, int& out) {
+    if (str.empty()) {
+        return false;
+    }
+
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+
+    errno = 0;
+    char* end_ptr = nullptr;
+    const long val = std::strtol(str.c_str(), &end_ptr, 10);
+
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+
+    if (val <= 0L || val > static_cast<long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+
+    out = static_cast<int>(val);
+    return true;
+}
+
+/**
+ * @brief Wyświetla instrukcję użycia programu na standardowym wyjściu błędów.
+ *
+ * @param prog_name Nazwa programu (argv[0]).
+ */
+void print_usage(const char* prog_name) {
+    const char* name = prog_name ? prog_name : "program";
+    std::cerr << "Uzycie:\n"
+              << "  " << name << " <liczba_podprzedzialow> <liczba_watkow>  (tryb wsadowy)\n"
+              << "  " << name << "                                          (tryb interaktywny)\n"
+              << "  <liczba_podprzedzialow> : dodatnia liczba calkowita (uint64_t > 0)\n"
+              << "  <liczba_watkow>         : dodatnia liczba calkowita (int > 0)\n";
+}
+
+/**
+ * @brief Pobiera i waliduje dodatnią liczbę podprzedziałów całkowania w trybie interaktywnym.
+ *
+ * @param out Wyjściowa liczba podprzedziałów (uint64_t > 0).
+ * @return true Jeśli udało się poprawnie pobrać wartość.
+ * @return false Jeśli wystąpił błąd strumienia lub koniec wejścia (EOF).
+ */
+bool prompt_num_intervals(uint64_t& out) {
+    while (true) {
+        std::cout << "\nWybierz liczbe podprzedzialow calkowania:\n"
+                  << "  1 -> 100 000 000\n"
+                  << "  2 -> 1 000 000 000\n"
+                  << "  3 -> 3 000 000 000\n"
+                  << "  4 -> Wlasna wartosc\n"
+                  << "Wybor (1-4): " << std::flush;
+
+        std::string choice_line;
+        if (!std::getline(std::cin, choice_line)) {
+            std::cerr << "\nBlad: nieoczekiwany koniec wejscia podczas wyboru liczby podprzedzialow.\n";
+            return false;
+        }
+        strip_trailing_cr(choice_line);
+
+        if (choice_line == "1") {
+            out = 100000000ULL;
+            return true;
+        }
+        if (choice_line == "2") {
+            out = 1000000000ULL;
+            return true;
+        }
+        if (choice_line == "3") {
+            out = 3000000000ULL;
+            return true;
+        }
+        if (choice_line == "4") {
+            while (true) {
+                std::cout << "Podaj wlasna liczbe podprzedzialow (dodatnia liczba calkowita uint64_t): " << std::flush;
+                std::string custom_line;
+                if (!std::getline(std::cin, custom_line)) {
+                    std::cerr << "\nBlad: nieoczekiwany koniec wejscia podczas podawania liczby podprzedzialow.\n";
+                    return false;
+                }
+                strip_trailing_cr(custom_line);
+
+                if (parse_positive_u64(custom_line, out)) {
+                    return true;
+                }
+                std::cerr << "Blad: niepoprawna wartosc '" << custom_line
+                          << "'. Wpisz dodatnia liczbe calkowita w zakresie uint64_t.\n";
+            }
+        }
+
+        std::cerr << "Blad: niepoprawna opcja '" << choice_line << "'. Wybierz numer od 1 do 4.\n";
+    }
+}
+
+/**
+ * @brief Pobiera i waliduje dodatnią liczbę wątków w trybie interaktywnym.
+ *
+ * @param out Wyjściowa liczba wątków (int > 0).
+ * @return true Jeśli udało się poprawnie pobrać wartość.
+ * @return false Jeśli wystąpił błąd strumienia lub koniec wejścia (EOF).
+ */
+bool prompt_num_threads(int& out) {
+    while (true) {
+        std::cout << "\nWybierz liczbe watkow:\n"
+                  << "  1 -> 1 watek\n"
+                  << "  2 -> 2 watki\n"
+                  << "  3 -> 4 watki\n"
+                  << "  4 -> 8 watkow\n"
+                  << "  5 -> 16 watkow\n"
+                  << "  6 -> 32 watki\n"
+                  << "  7 -> Wlasna wartosc\n"
+                  << "Wybor (1-7): " << std::flush;
+
+        std::string choice_line;
+        if (!std::getline(std::cin, choice_line)) {
+            std::cerr << "\nBlad: nieoczekiwany koniec wejscia podczas wyboru liczby watkow.\n";
+            return false;
+        }
+        strip_trailing_cr(choice_line);
+
+        if (choice_line == "1") {
+            out = 1;
+            return true;
+        }
+        if (choice_line == "2") {
+            out = 2;
+            return true;
+        }
+        if (choice_line == "3") {
+            out = 4;
+            return true;
+        }
+        if (choice_line == "4") {
+            out = 8;
+            return true;
+        }
+        if (choice_line == "5") {
+            out = 16;
+            return true;
+        }
+        if (choice_line == "6") {
+            out = 32;
+            return true;
+        }
+        if (choice_line == "7") {
+            while (true) {
+                std::cout << "Podaj wlasna liczbe watkow (dodatnia liczba calkowita int): " << std::flush;
+                std::string custom_line;
+                if (!std::getline(std::cin, custom_line)) {
+                    std::cerr << "\nBlad: nieoczekiwany koniec wejscia podczas podawania liczby watkow.\n";
+                    return false;
+                }
+                strip_trailing_cr(custom_line);
+
+                if (parse_positive_int(custom_line, out)) {
+                    return true;
+                }
+                std::cerr << "Blad: niepoprawna wartosc '" << custom_line
+                          << "'. Wpisz dodatnia liczbe calkowita w zakresie int.\n";
+            }
+        }
+
+        std::cerr << "Blad: niepoprawna opcja '" << choice_line << "'. Wybierz numer od 1 do 7.\n";
+    }
+}
+
+/**
+ * @brief Główna funkcja programu obsługująca tryb CLI i tryb interaktywny, obliczenia równoległe oraz pomiar czasu.
+ *
+ * @param argc Liczba argumentów wiersza poleceń.
+ * @param argv Tablica argumentów wiersza poleceń.
+ * @return 0 w przypadku powodzenia, wartość niezerowa w przypadku błędu argumentów lub wejścia.
+ */
+int main(int argc, char* argv[]) {
+    uint64_t num_intervals = 0;
+    int requested_threads = 0;
+
+    if (argc == 3) {
+        if (!parse_positive_u64(argv[1], num_intervals)) {
+            std::cerr << "Blad: niepoprawna liczba podprzedzialow '" << argv[1]
+                      << "'. Oczekiwano dodatniej liczby calkowitej (uint64_t).\n";
+            print_usage(argv[0]);
+            return 1;
+        }
+
+        if (!parse_positive_int(argv[2], requested_threads)) {
+            std::cerr << "Blad: niepoprawna liczba watkow '" << argv[2]
+                      << "'. Oczekiwano dodatniej liczby calkowitej (int).\n";
+            print_usage(argv[0]);
+            return 1;
+        }
+    } else if (argc == 1) {
+        if (!prompt_num_intervals(num_intervals) || !prompt_num_threads(requested_threads)) {
+            return 1;
+        }
+    } else {
+        std::cerr << "Blad: niepoprawna liczba argumentow.\n";
+        print_usage(argc > 0 ? argv[0] : nullptr);
+        return 1;
+    }
+
+    // Jesli podprzedzialow jest mniej niz zadanych watkow, nie ma sensu tworzyc pustych watkow.
+    const std::size_t active_threads = static_cast<std::size_t>(
+        std::min<uint64_t>(num_intervals, static_cast<uint64_t>(requested_threads))
+    );
+
+    const double step = 1.0 / static_cast<double>(num_intervals);
+    const uint64_t base_chunk = num_intervals / static_cast<uint64_t>(active_threads);
+    const uint64_t remainder = num_intervals % static_cast<uint64_t>(active_threads);
+
+    std::vector<double> partial_sums(active_threads, 0.0);
+    std::vector<std::thread> threads;
+    threads.reserve(active_threads);
+
+    const auto start_time = std::chrono::steady_clock::now();
+
+    for (std::size_t t = 0; t < active_threads; ++t) {
+        const uint64_t t_u64 = static_cast<uint64_t>(t);
+        const uint64_t start_idx = t_u64 * base_chunk + std::min<uint64_t>(t_u64, remainder);
+        const uint64_t chunk_size = base_chunk + (t_u64 < remainder ? 1ULL : 0ULL);
+        const uint64_t end_idx = start_idx + chunk_size;
+
+        threads.emplace_back([start_idx, end_idx, step, &partial_sums, t]() {
+            double local_sum = 0.0;
+            for (uint64_t i = start_idx; i < end_idx; ++i) {
+                const double x = (static_cast<double>(i) + 0.5) * step;
+                local_sum += 4.0 / (1.0 + x * x);
+            }
+            partial_sums[t] = local_sum * step;
+        });
+    }
+
+    for (std::thread& th : threads) {
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+
+    const auto end_time = std::chrono::steady_clock::now();
+
+    double pi_approx = 0.0;
+    for (double val : partial_sums) {
+        pi_approx += val;
+    }
+
+    const std::chrono::duration<double> elapsed_seconds = end_time - start_time;
+
+    std::cout << "\n"
+              << std::setprecision(15)
+              << "Przyblizona wartosc PI: " << pi_approx << "\n"
+              << "Uzyta liczba watkow:    " << active_threads << "\n"
+              << "Liczba podprzedzialow:  " << num_intervals << "\n"
+              << std::setprecision(6) << std::fixed
+              << "Czas obliczen (s):      " << elapsed_seconds.count() << "\n";
+
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+
+Opisz mi jak działa ten algorytm a także program który wygenerowałeś.
+
+
+
+### Jak działa algorytm
+
+Program przybliża wartość liczby $\pi$ przez obliczenie całki oznaczonej:
+
+$$\pi = 4 \arctan(1) = \int_0^1 \frac{4}{1 + x^2}\,dx$$
+
+Metoda prostokątów ze środkiem przedziału dzieli odcinek $[0, 1]$ na $N$ równych podprzedziałów (gdzie $N$ to `num_intervals`).
+
+* **Szerokość kroku:** Każdy podprzedział ma szerokość $\Delta x = \frac{1}{N}$ (w kodzie `step`).
+* **Środek $i$-tego podprzedziału:** Dla indeksu $i \in \{0, 1, \dots, N - 1\}$ lewy koniec leży w punkcie $i \cdot \Delta x$, a środek w punkcie:
+
+$$x_i = \left(i + \frac{1}{2}\right)\Delta x$$
+
+
+* **Suma pól prostokątów:** Wysokość każdego prostokąta wynosi $f(x_i) = \frac{4}{1 + x_i^2}$. Sumujemy wartości funkcji dla wszystkich środków i mnożymy przez $\Delta x$ na końcu, aby ograniczyć liczbę mnożeń wewnątrz pętli.
+
+Na rysunku wysokość każdego prostokąta wyznacza wartość funkcji $y = f(x)$ w środku danego podprzedziału o szerokości $\Delta x$.
+
+---
+
+### Jak działa program `main.cpp`
+
+Program dzieli pracę między wiele wątków i zbiera wyniki bez blokad oraz bez wyścigów danych.
+
+#### 1. Wybór trybu i walidacja wejścia
+
+* **Tryb wsadowy (`argc == 3`):** Odczytuje `<liczba_podprzedzialow>` i `<liczba_watkow>` bezpośrednio z argumentów wiersza poleceń.
+* **Tryb interaktywny (`argc == 1`):** Wywołuje `prompt_num_intervals` oraz `prompt_num_threads`. Każda funkcja czyta wiersz przez `std::getline`, usuwa znak `\r` przez `strip_trailing_cr` i obsługuje gotowe opcje lub wpis własny.
+* **Walidacja liczb:** Funkcje `parse_positive_u64` oraz `parse_positive_int` sprawdzają, czy napis nie jest pusty, zawiera wyłącznie cyfry `0`–`9`, nie daje zera i mieści się w zakresie `uint64_t` lub `int` (z kontrolą `errno == ERANGE`).
+
+#### 2. Równomierny podział przedziałów
+
+* **Liczba aktywnych wątków (`active_threads`):** Używa `std::min` (z `<algorithm>`), aby nie tworzyć pustych wątków, gdy liczba podprzedziałów jest mniejsza niż żądana liczba wątków.
+* **Równe porcje:** Dzielenie całkowite `base_chunk = num_intervals / active_threads` wyznacza bazowy rozmiar bloku, a reszta `remainder = num_intervals % active_threads` dodaje po jednym podprzedziale pierwszym `remainder` wątkom. Dzięki temu różnica wielkości bloków między dowolnymi wątkami wynosi najwyżej `1`.
+
+#### 3. Obliczenia równoległe i pomiar czasu
+
+* **Zegar monotoniczny:** Pomiar czasu (`start_time` i `end_time`) używa `std::chrono::steady_clock` i obejmuje wyłącznie utworzenie wątków, wykonanie obliczeń oraz ich złączenie (`join()`).
+* **Brak wyścigów danych:** Każdy wątek dostaje własne granice `[start_idx, end_idx)` i własny indeks `t`. Wyrażenie lambda akumuluje wynik w lokalnej zmiennej `local_sum`, a po zakończeniu pętli zapisuje `local_sum * step` do niezależnego elementu `partial_sums[t]`.
+* **Agregacja końcowa:** Po wywołaniu `th.join()` dla wszystkich wątków główny wątek sumuje elementy wektora `partial_sums` do zmiennej `pi_approx` i wypisuje wynik.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+Kod + polecenie:
+Przeprowadź szczegółowy audyt poniższego kodu w języku C++, który oblicza przybliżoną wartość liczby PI metodą prostokątów ze środkiem przedziału z wykorzystaniem wielowątkowości (std::thread) i wyrażeń lambda. Oceń go pod kątem: 1. Poprawności matematycznej i algorytmicznej (czy wzór całki i podział przedziałów na wątki nie gubią ani nie dublują kroków). 2. Bezpieczeństwa wielowątkowego (czy nie występują wyścigi danych – data race – ani zjawisko false sharing). 3. Zarządzania pamięcią i stabilności (czy nie ma ryzyka wycieków pamięci lub przepełnienia zmiennych przy 3 000 000 000 iteracji i 50 wątkach). 4. Jakości walidacji danych wejściowych oraz dołączonych bibliotek. Wskaż, czy program jest napisany poprawnie, czy wymaga jakichkolwiek poprawek.
+
+
+
+
+
+Szczegółowy audyt kodu C++ – obliczanie liczby PI metodą prostokątów
+Po przeanalizowaniu przedstawionego kodu mogę stwierdzić, że jego konstrukcja jest zasadniczo poprawna. Zastosowano prawidłowy wzór matematyczny, poprawny podział pracy pomiędzy wątki oraz odpowiednie mechanizmy synchronizacji.
+
+Nie oznacza to jednak, że kod jest całkowicie pozbawiony potencjalnych problemów. Warto zwrócić uwagę na kilka szczegółów dotyczących wydajności, współdzielenia pamięci, obsługi wyjątków i walidacji.
+
+Poniżej przedstawiam audyt wszystkich czterech wskazanych obszarów.
+1. Poprawność matematyczna i algorytmiczna
+Poprawnie zaimplementowany algorytm
+1.1. Wzór matematyczny
+Program wykorzystuje metodę prostokątów ze środkiem przedziału (ang. Midpoint Rule).
+
+Punktem wyjścia jest całka:
+\[
+\pi = \int_0^1 \frac{4}{1+x^2}\,dx
+\]
+
+Funkcja podcałkowa:
+\[
+f(x)=\frac{4}{1+x^2}
+\]
+
+Przedział całkowania dzielony jest na \(N\) równych podprzedziałów.
+
+Szerokość pojedynczego podprzedziału wynosi:
+\[
+h=\frac{1}{N}
+\]
+
+Wartość funkcji obliczana jest w środku każdego podprzedziału:
+\[
+x_i=\left(i+\frac{1}{2}\right)h
+\]
+
+Przybliżenie liczby PI otrzymujemy ze wzoru:
+\[
+\pi \approx h\sum_{i=0}^{N-1}
+\frac{4}{1+x_i^2}
+\]
+
+W kodzie odpowiadają temu instrukcje:
+const double step = 1.0 / static_cast<double>(num_intervals);
+
+
+oraz:
+const double x = (static_cast<double>(i) + 0.5) * step;
+local_sum += 4.0 / (1.0 + x * x);
+
+
+Na końcu każdego wątku:
+partial_sums[t] = local_sum * step;
+
+
+Wniosek: implementacja matematyczna jest prawidłowa. Wykorzystuje odpowiednie punkty środkowe i prawidłowo uwzględnia szerokość podprzedziału.
+1.2. Podział pracy pomiędzy wątki
+To jeden z najważniejszych elementów programu.
+
+Kod wykorzystuje dwa mechanizmy:
+const uint64_t base_chunk =
+    num_intervals / static_cast<uint64_t>(active_threads);
+
+const uint64_t remainder =
+    num_intervals % static_cast<uint64_t>(active_threads);
+
+
+- base_chunk określa podstawową liczbę iteracji przypadających na jeden wątek.
+- remainder określa liczbę dodatkowych iteracji, które należy rozdzielić pomiędzy pierwsze wątki.
+Następnie:
+const uint64_t start_idx =
+    t_u64 * base_chunk + std::min<uint64_t>(t_u64, remainder);
+
+const uint64_t chunk_size =
+    base_chunk + (t_u64 < remainder ? 1ULL : 0ULL);
+
+const uint64_t end_idx = start_idx + chunk_size;
+
+
+Takie rozwiązanie gwarantuje równomierny podział pracy.
+
+Przykład dla 10 podprzedziałów i 3 wątków:
+Wątek	Zakres iteracji	Liczba iteracji
+1	0–3	4
+2	4–6	3
+3	7–9	3
+Każdy podprzedział zostaje przetworzony dokładnie jeden raz.
+
+Nie występuje:
+- pominięcie iteracji,
+- podwójne przetworzenie iteracji,
+- nakładanie się zakresów,
+- tworzenie pustych wątków, jeżeli liczba podprzedziałów jest mniejsza od liczby żądanych wątków.
+Wniosek: podział pracy został wykonany prawidłowo.
+1.3. Obsługa liczby aktywnych wątków
+const std::size_t active_threads =
+    static_cast<std::size_t>(
+        std::min<uint64_t>(
+            num_intervals,
+            static_cast<uint64_t>(requested_threads)
+        )
+    );
+
+
+To dobre rozwiązanie.
+
+Jeżeli użytkownik poda:
+- 5 podprzedziałów,
+- 50 wątków,
+program utworzy tylko 5 wątków.
+
+Nie ma potrzeby tworzenia kolejnych 45 wątków, które nie miałyby żadnej pracy.
+2. Bezpieczeństwo wielowątkowe
+Brak klasycznego data race
+2.1. Wyścigi danych (Data Race)
+W kodzie:
+std::vector<double> partial_sums(active_threads, 0.0);
+
+
+Każdy wątek zapisuje wynik do osobnego elementu wektora:
+partial_sums[t] = local_sum * step;
+
+
+Przykładowo:
+- wątek 0 zapisuje do partial_sums[0],
+- wątek 1 zapisuje do partial_sums[1],
+- wątek 2 zapisuje do partial_sums[2].
+Wątki nie modyfikują tych samych elementów.
+
+Co istotne, wektor nie jest w trakcie wykonywania wątków powiększany ani modyfikowany strukturalnie.
+
+Każdy wątek korzysta również z własnej zmiennej lokalnej:
+double local_sum = 0.0;
+
+
+Nie występuje więc współdzielenie sum częściowych pomiędzy wątkami.
+2.2. Synchronizacja przez join()
+for (std::thread& th : threads) {
+    if (th.joinable()) {
+        th.join();
+    }
+}
+
+
+Jest to prawidłowy mechanizm synchronizacji.
+
+Funkcja join() powoduje oczekiwanie na zakończenie danego wątku.
+
+Dzięki temu program nie rozpoczyna sumowania wyników, zanim wszystkie wątki zakończą obliczenia.
+
+Dodatkowo zakończenie wątku przez join() zapewnia odpowiednią synchronizację pamięci (happens-before).
+
+Nie ma zatem potrzeby stosowania:
+- std::mutex,
+- std::atomic,
+- sekcji krytycznych.
+W obecnej implementacji byłyby one zbędne.
+2.3. False Sharing
+Tutaj pojawia się jeden potencjalny problem wydajnościowy.
+
+Chociaż każdy wątek zapisuje do innego elementu tablicy, elementy double mogą znajdować się w tej samej linii pamięci podręcznej procesora (cache line).
+
+Przykładowo:
+Przykładowy układ pamięci
+T0
+
+8 B
+
+T1
+
+8 B
+
+T2
+
+8 B
+
+T3
+
+8 B
+
+T4
+
+8 B
+
+T5
+
+8 B
+
+T6
+
+8 B
+
+T7
+
+8 B
+
+
+Przykładowo 8 elementów double zajmuje 64 bajty.
+Jeżeli linia cache ma 64 bajty, kilka wątków może zapisywać do różnych elementów tej samej linii.
+Może to prowadzić do zjawiska False Sharing.
+
+Należy jednak podkreślić, że w przedstawionym programie problem ten ma niewielkie znaczenie praktyczne.
+
+Dlaczego?
+
+Każdy wątek wykonuje miliardy operacji obliczeniowych, a do partial_sums zapisuje wynik tylko jeden raz.
+
+Potencjalne False Sharing występuje zatem głównie podczas zapisywania wyników końcowych.
+
+Wniosek: nie jest to błąd poprawności ani bezpieczeństwa. Nie ma konieczności wprowadzania alignas(64) lub dodatkowego wyrównywania pamięci.
+3. Zarządzanie pamięcią i stabilność programu
+Brak wycieków pamięci i przepełnień dla wskazanego obciążenia
+3.1. Zarządzanie pamięcią
+Program wykorzystuje:
+std::vector<double> partial_sums(active_threads, 0.0);
+std::vector<std::thread> threads;
+threads.reserve(active_threads);
+
+
+Oba wektory zarządzają pamięcią automatycznie.
+
+Nie występują tutaj:
+- ręczne alokowanie pamięci przez new,
+- ręczne zwalnianie pamięci przez delete,
+- wskaźniki wymagające samodzielnego zarządzania,
+- dynamiczne powiększanie wektora wyników podczas pracy wątków.
+Zastosowanie:
+threads.reserve(active_threads);
+
+
+jest również korzystne, ponieważ ogranicza konieczność ponownej realokacji pamięci wektora podczas dodawania wątków.
+
+Wniosek: standardowe zarządzanie pamięcią jest prawidłowe i nie występuje klasyczny wyciek pamięci.
+3.2. Przepełnienie zmiennych przy 3 miliardach iteracji i 50 wątkach
+Sprawdźmy najważniejsze zmienne.
+Zmienna	Typ	Maksymalna wartość w rozpatrywanym przypadku
+num_intervals	uint64_t	3 000 000 000
+requested_threads	int	50
+active_threads	size_t	50
+base_chunk	uint64_t	60 000 000
+remainder	uint64_t	0
+start_idx	uint64_t	2 940 000 000
+end_idx	uint64_t	3 000 000 000
+i	uint64_t	maksymalnie 2 999 999 999
+Wszystkie wartości mieszczą się w zakresach odpowiednich typów.
+
+Dla 3 miliardów iteracji i 50 wątków każdy wątek otrzymuje dokładnie:
+\[
+\frac{3\,000\,000\,000}{50}
+=60\,000\,000
+\]
+
+iteracji.
+
+Nie występuje tutaj ryzyko przepełnienia zmiennych całkowitoliczbowych.
+
+Warto również zauważyć, że zastosowanie uint64_t dla liczby podprzedziałów jest odpowiednie. Typ ten pozwala obsługiwać znacznie większe wartości niż standardowy int.
+3.3. Dokładność obliczeń zmiennoprzecinkowych
+Program wykorzystuje typ:
+double
+
+
+Jest to właściwy wybór do obliczeń numerycznych tego rodzaju.
+
+Należy jednak pamiętać, że double nie zapewnia nieograniczonej precyzji.
+
+Przybliżenie PI jest obarczone dwoma rodzajami błędów:
+1. Błąd metody numerycznej – wynikający z przybliżania całki skończoną liczbą prostokątów.
+2. Błąd arytmetyki zmiennoprzecinkowej – wynikający z ograniczonej precyzji reprezentacji liczb.
+Warto również zauważyć, że dla bardzo dużych wartości num_intervals, przekraczających \(2^{53}\), typ double nie reprezentuje już dokładnie wszystkich kolejnych liczb całkowitych.
+
+Nie stanowi to problemu dla 3 miliardów iteracji, ponieważ:
+\[
+3\,000\,000\,000 < 2^{53}
+\]
+
+Wniosek: dla wskazanego obciążenia zastosowanie double jest odpowiednie.
+3.4. Ważny problem: tworzenie dużej liczby wątków
+W kodzie użytkownik może podać dowolną dodatnią wartość typu int.
+
+Oznacza to, że może teoretycznie zażądać nawet tysięcy wątków.
+
+Przy 50 wątkach nie powinno to stanowić problemu dla odpowiedniego komputera, ale przy znacznie większych wartościach może dojść do:
+- wyczerpania dostępnych zasobów systemowych,
+- błędu podczas tworzenia wątku (std::system_error),
+- pogorszenia wydajności wynikającego z nadmiernej liczby wątków.
+Nie jest to błąd samego algorytmu, lecz ograniczenie zasobów sprzętowych i systemowych.
+
+Można rozważyć ograniczenie maksymalnej liczby wątków do liczby dostępnych procesorów logicznych, pobieranej przez:
+std::thread::hardware_concurrency()
+
+
+Nie jest to jednak obowiązkowe. Funkcja ta może również zwrócić zero, jeżeli system nie potrafi określić tej wartości.
+3.5. Istotna uwaga dotycząca wyjątków przy tworzeniu wątków
+To jedyny punkt w tym obszarze, który zdecydowanie zalecam poprawić.
+
+Obecnie wątki tworzone są w pętli:
+threads.emplace_back([start_idx, end_idx, step, &partial_sums, t]() {
+    // obliczenia
+});
+
+
+Załóżmy, że program poprawnie utworzy 10 wątków, ale podczas próby utworzenia jedenastego system zgłosi std::system_error.
+
+W takiej sytuacji wykonywanie programu może doprowadzić do wywołania std::terminate().
+
+Powód jest następujący: destruktor obiektu std::thread, który nadal jest joinable, wywołuje std::terminate().
+
+Samo zastosowanie std::vector nie rozwiązuje tego problemu.
+
+Zalecane rozwiązanie: w C++20 można zastosować std::jthread, którego destruktor automatycznie dołącza wątek.
+
+Alternatywnie można zastosować odpowiednią obsługę wyjątków i zagwarantować dołączenie wszystkich już utworzonych wątków.
+
+Nie jest to problem, który musi wystąpić przy 50 wątkach, ale poprawienie go zwiększyłoby odporność programu na błędy środowiskowe.
+4. Walidacja danych wejściowych i dołączone biblioteki
+4.1. Walidacja liczby podprzedziałów
+Funkcja:
+bool parse_positive_u64(const std::string& str, uint64_t& out)
+
+
+została przygotowana prawidłowo.
+
+Sprawdza:
+- czy wejście nie jest puste,
+- czy zawiera wyłącznie cyfry,
+- czy wartość nie jest zerowa,
+- czy nie występuje przepełnienie,
+- czy wynik mieści się w zakresie uint64_t.
+Dodatkowo wykorzystuje:
+errno = 0;
+
+
+oraz:
+if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0')
+
+
+Dzięki temu program wykrywa nieprawidłowe wyniki konwersji.
+4.2. Walidacja liczby wątków
+Analogicznie funkcja:
+bool parse_positive_int(const std::string& str, int& out)
+
+
+poprawnie sprawdza dodatnią liczbę całkowitą mieszczącą się w zakresie int.
+
+Nie pozwala podać:
+- zera,
+- liczb ujemnych,
+- liter,
+- znaków specjalnych,
+- wartości przekraczających zakres typu.
+Obie funkcje są poprawnie zaprojektowane.
+4.3. Obsługa trybu interaktywnego
+Program posiada dwa sposoby uruchamiania:
+
+Tryb wsadowy:
+program 3000000000 50
+
+
+Tryb interaktywny:
+program
+
+
+W drugim przypadku użytkownik wybiera liczbę podprzedziałów oraz wątków.
+
+Zastosowanie std::getline() jest dobrym rozwiązaniem, ponieważ umożliwia kontrolowanie całego wprowadzonego wiersza.
+
+Dodatkowo:
+strip_trailing_cr(choice_line);
+
+
+usuwa końcowy znak \r, co poprawia obsługę wejścia pochodzącego z systemów wykorzystujących zakończenia linii CRLF.
+
+Obsługa końca wejścia (EOF) również została uwzględniona.
+
+Wniosek: walidacja danych wejściowych jest solidna.
+4.4. Dołączone biblioteki
+Przeanalizowałem wszystkie dołączone nagłówki.
+Biblioteka	Zastosowanie	Ocena
+<algorithm>	std::min	Potrzebna
+<chrono>	Pomiar czasu	Potrzebna
+<cerrno>	Obsługa errno, ERANGE	Potrzebna
+<cstdint>	uint64_t	Potrzebna
+<cstdlib>	strtoull, strtol	Potrzebna
+<iomanip>	Formatowanie wyniku	Potrzebna
+<iostream>	Wejście i wyjście	Potrzebna
+<limits>	numeric_limits	Potrzebna
+<string>	std::string	Potrzebna
+<thread>	Wielowątkowość	Potrzebna
+<vector>	Przechowywanie wątków i sum	Potrzebna
+Wszystkie wymienione nagłówki mają uzasadnione zastosowanie.
+
+Jedna drobna uwaga: warto jawnie dołączyć:
+#include <cstddef>
+
+
+Ponieważ program wykorzystuje std::size_t.
+
+Niektóre inne nagłówki mogą pośrednio udostępniać tę definicję, ale lepiej nie polegać na takim zachowaniu.
+
+Dodatkowo, dla maksymalnej przenośności, zalecam używanie std::uint64_t zamiast globalnego uint64_t w całym programie.
+
+Nie jest to konieczna poprawka dla popularnych kompilatorów, takich jak GCC, Clang czy MSVC.
+5. Dodatkowe uwagi dotyczące wydajności
+Warto zwrócić uwagę na jeszcze trzy kwestie.
+
+1. Kolejność sumowania
+
+Każdy wątek oblicza własną sumę częściową, a następnie wyniki są dodawane w głównym wątku:
+double pi_approx = 0.0;
+
+for (double val : partial_sums) {
+    pi_approx += val;
+}
+
+
+Jest to prawidłowe rozwiązanie. Należy jedynie pamiętać, że zmiana liczby wątków może nieznacznie zmienić końcowy wynik ze względu na kolejność operacji zmiennoprzecinkowych.
+
+2. Pomiar czasu
+
+Zastosowanie:
+std::chrono::steady_clock::now()
+
+
+jest właściwe. Ten zegar jest przeznaczony do pomiaru upływającego czasu i nie jest podatny na zmianę zegara systemowego.
+
+Pomiar obejmuje tworzenie wątków, wykonywanie obliczeń oraz oczekiwanie na ich zakończenie. Nie obejmuje natomiast końcowego sumowania wyników.
+
+3. Kompilacja
+
+Przy korzystaniu z std::thread na GCC w systemach Linux należy pamiętać o opcji -pthread.
+
+Przykładowa kompilacja:
+g++ -O2 -std=c++17 -pthread main.cpp -o program
+
+
+6. Podsumowanie audytu
+Ocena końcowa
+Poprawny algorytm
+
+Program jest poprawny
+Nie stwierdziłem błędów matematycznych ani błędów w podziale pracy pomiędzy wątki. Wskazane poprawki dotyczą przede wszystkim odporności i przenośności kodu.
+Obszar audytu	Wynik
+Wzór matematyczny	Poprawny
+Podział iteracji	Poprawny
+Data Race	Nie występuje
+False Sharing	Znikome ryzyko
+Zarządzanie pamięcią	Poprawne
+Przepełnienie przy 3 mld iteracji	Nie występuje
+Typ double	Odpowiedni
+Walidacja danych	Poprawna
+Biblioteki	Poprawne
+Obsługa wyjątków przy tworzeniu wątków	Do poprawy
+7. Czy należy wprowadzić poprawki?
+Moja rekomendacja:
+Priorytet	Poprawka	Czy konieczna?
+1	Zabezpieczenie tworzenia wątków przed std::system_error	Zalecana
+2	Dodanie #include <cstddef>	Zalecana
+3	Zastosowanie std::uint64_t	Opcjonalna
+4	Ograniczenie maksymalnej liczby wątków	Opcjonalne
+5	Wyrównanie pamięci w celu eliminacji False Sharing	Niepotrzebne
+Ostateczny werdykt
+Nie ma potrzeby przebudowywania programu ani zmieniania zastosowanego algorytmu.
+
+Kod prawidłowo realizuje metodę prostokątów ze środkiem przedziału, wykorzystuje poprawny podział pracy i nie zawiera klasycznych wyścigów danych.
+
+Przy 3 000 000 000 podprzedziałów i 50 wątkach nie powinno wystąpić przepełnienie zmiennych całkowitoliczbowych.
+
+Jedyną poprawką, którą zdecydowanie zalecam przed uznaniem programu za odporny na błędy środowiskowe, jest zabezpieczenie procesu tworzenia wątków przed wyjątkami.
+
+Po wprowadzeniu tej poprawki i dwóch drobnych usprawnieniach dotyczących nagłówków oraz typów całkowitoliczbowych program będzie miał bardzo solidną konstrukcję.
+
+Moim zdaniem nie ma uzasadnienia, aby na tym etapie komplikować go mutexami, atomikami czy wyrównywaniem pamięci.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+Napisz skrypt w języku Python, który zautomatyzuje testy wydajnościowe mojego programu w C++ (src/main.exe). Skrypt powinien uruchamiać program dla trzech wartości liczby podprzedziałów: 100000000, 1000000000 oraz 3000000000, a dla każdej z nich przetestować liczbę wątków od 1 do 50 (łącznie 150 uruchomień). Skrypt ma przechwytywać ze standardowego wyjścia wyliczoną wartość PI oraz czas obliczeń (z linii zaczynającej się od 'Czas obliczen (s):'), wyświetlać postęp w konsoli, zapisać wszystkie wyniki do pliku CSV (results/wyniki.csv), a następnie za pomocą biblioteki matplotlib wygenerować i zapisać do pliku results/wykres_wydajnosci.png czytelny wykres liniowy (Oś X: liczba wątków 1–50, Oś Y: czas obliczeń w sekundach, trzy osobne serie danych z legendą dla poszczególnych liczb podprzedziałów, siatka pomocnicza, tytuły osi w języku polskim).
+
+
+
+
+
+
+
+
+
+
+
+
+"""Skrypt automatyzujacy testy wydajnosciowe programu src/main.exe dla metody prostokatow PI."""
+
+from __future__ import annotations
+
+import csv
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+
+
+INTERVAL_VALUES: tuple[int, ...] = (100_000_000, 1_000_000_000, 3_000_000_000)
+THREAD_COUNTS: range = range(1, 51)
+PI_PATTERN: re.Pattern[str] = re.compile(r"^Przyblizona wartosc PI:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$")
+TIME_PREFIX: str = "Czas obliczen (s):"
+
+
+def parse_program_output(stdout: str, num_intervals: int, num_threads: int) -> tuple[float, float]:
+    """Wyciaga przyblizona wartosc PI oraz czas obliczen ze standardowego wyjscia programu."""
+    pi_value: float | None = None
+    elapsed_time: float | None = None
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        pi_match = PI_PATTERN.match(line)
+        if pi_match:
+            pi_value = float(pi_match.group(1))
+        elif line.startswith(TIME_PREFIX):
+            time_part = line[len(TIME_PREFIX) :].strip().split()[0]
+            elapsed_time = float(time_part)
+
+    if pi_value is None or elapsed_time is None:
+        raise ValueError(
+            f"Nie udalo sie sparsowac wyjscia programu dla podprzedzialow={num_intervals}, "
+            f"watkow={num_threads}.\nWyjscie:\n{stdout}"
+        )
+
+    return pi_value, elapsed_time
+
+
+def run_benchmarks(exe_path: Path, csv_path: Path) -> dict[int, list[tuple[int, float]]]:
+    """Uruchamia testy wydajnosciowe (150 przebiegow) i zapisuje wyniki do pliku CSV."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    total_runs = len(INTERVAL_VALUES) * len(THREAD_COUNTS)
+    current_run = 0
+    series_by_intervals: dict[int, list[tuple[int, float]]] = {n: [] for n in INTERVAL_VALUES}
+
+    with csv_path.open(mode="w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(["liczba_podprzedzialow", "liczba_watkow", "przyblizone_pi", "czas_obliczen_s"])
+
+        for num_intervals in INTERVAL_VALUES:
+            for num_threads in THREAD_COUNTS:
+                current_run += 1
+                print(
+                    f"[{current_run}/{total_runs}] Podprzedzialy: {num_intervals}, "
+                    f"Watki: {num_threads} ...",
+                    end=" ",
+                    flush=True,
+                )
+
+                completed = subprocess.run(
+                    [str(exe_path), str(num_intervals), str(num_threads)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+                if completed.returncode != 0:
+                    raise RuntimeError(
+                        f"Program zakonczyl sie kodem {completed.returncode} dla "
+                        f"podprzedzialow={num_intervals}, watkow={num_threads}.\n"
+                        f"STDERR:\n{completed.stderr}\nSTDOUT:\n{completed.stdout}"
+                    )
+
+                pi_value, elapsed_time = parse_program_output(
+                    completed.stdout, num_intervals, num_threads
+                )
+                writer.writerow([num_intervals, num_threads, f"{pi_value:.15f}", f"{elapsed_time:.6f}"])
+                csv_file.flush()
+
+                series_by_intervals[num_intervals].append((num_threads, elapsed_time))
+                print(f"PI={pi_value:.12f}, czas={elapsed_time:.6f} s")
+
+    return series_by_intervals
+
+
+def generate_chart(series_by_intervals: dict[int, list[tuple[int, float]]], chart_path: Path) -> None:
+    """Generuje i zapisuje wykres liniowy czasu obliczen w zaleznosci od liczby watkow."""
+    chart_path.parent.mkdir(parents=True, exist_ok=True)
+
+    plt.figure(figsize=(11, 6.5))
+
+    for num_intervals in INTERVAL_VALUES:
+        points = series_by_intervals[num_intervals]
+        threads = [p[0] for p in points]
+        times = [p[1] for p in points]
+        plt.plot(
+            threads,
+            times,
+            marker="o",
+            markersize=3.5,
+            linewidth=1.6,
+            label=f"{num_intervals:,} podprzedzialow".replace(",", " "),
+        )
+
+    plt.title("Czas obliczen liczby PI w zaleznosci od liczby watkow")
+    plt.xlabel("Liczba watkow")
+    plt.ylabel("Czas obliczen (s)")
+    plt.xlim(1, 50)
+    plt.xticks(range(1, 51, 2))
+    plt.grid(True, linestyle="--", alpha=0.6)
+    plt.legend(title="Liczba podprzedzialow")
+    plt.tight_layout()
+    plt.savefig(chart_path, dpi=150)
+    plt.close()
+
+
+def main() -> int:
+    """Glowny punkt wejscia skryptu benchmarkowego."""
+    project_root = Path(__file__).resolve().parent
+    exe_path = project_root / "src" / "main.exe"
+    csv_path = project_root / "results" / "wyniki.csv"
+    chart_path = project_root / "results" / "wykres_wydajnosci.png"
+
+    if not exe_path.is_file():
+        print(f"Blad: nie znaleziono pliku wykonywalnego '{exe_path}'.", file=sys.stderr)
+        return 1
+
+    try:
+        series_by_intervals = run_benchmarks(exe_path, csv_path)
+        generate_chart(series_by_intervals, chart_path)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Blad podczas wykonywania testow: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"\nZapisano wyniki do: {csv_path}")
+    print(f"Zapisano wykres do: {chart_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+Zmodyfikuj powyższy skrypt w Pythonie, uwzględniając dwie poprawki:
+1. Skrypt będzie umieszczony w podfolderze scripts/benchmark.py, dlatego katalog główny projektu (project_root) musi być wyznaczany jako Path(__file__).resolve().parent.parent, tak aby poprawnie znajdował src/main.exe oraz zapisywał pliki w results/wyniki.csv i results/wykres_wydajnosci.png.
+2. Jako separator kolumn w pliku CSV użyj średnika (delimiter=';'), aby plik otwierał się poprawnie w polskim arkuszu kalkulacyjnym.
+
+
+
+
+
+
+
+"""Skrypt automatyzujacy testy wydajnosciowe programu src/main.exe dla metody prostokatow PI."""
+
+from __future__ import annotations
+
+import csv
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+
+
+INTERVAL_VALUES: tuple[int, ...] = (100_000_000, 1_000_000_000, 3_000_000_000)
+THREAD_COUNTS: range = range(1, 51)
+PI_PATTERN: re.Pattern[str] = re.compile(r"^Przyblizona wartosc PI:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$")
+TIME_PREFIX: str = "Czas obliczen (s):"
+
+
+def parse_program_output(stdout: str, num_intervals: int, num_threads: int) -> tuple[float, float]:
+    """Wyciaga przyblizona wartosc PI oraz czas obliczen ze standardowego wyjscia programu."""
+    pi_value: float | None = None
+    elapsed_time: float | None = None
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        pi_match = PI_PATTERN.match(line)
+        if pi_match:
+            pi_value = float(pi_match.group(1))
+        elif line.startswith(TIME_PREFIX):
+            time_part = line[len(TIME_PREFIX) :].strip().split()[0]
+            elapsed_time = float(time_part)
+
+    if pi_value is None or elapsed_time is None:
+        raise ValueError(
+            f"Nie udalo sie sparsowac wyjscia programu dla podprzedzialow={num_intervals}, "
+            f"watkow={num_threads}.\nWyjscie:\n{stdout}"
+        )
+
+    return pi_value, elapsed_time
+
+
+def run_benchmarks(exe_path: Path, csv_path: Path) -> dict[int, list[tuple[int, float]]]:
+    """Uruchamia testy wydajnosciowe (150 przebiegow) i zapisuje wyniki do pliku CSV."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    total_runs = len(INTERVAL_VALUES) * len(THREAD_COUNTS)
+    current_run = 0
+    series_by_intervals: dict[int, list[tuple[int, float]]] = {n: [] for n in INTERVAL_VALUES}
+
+    with csv_path.open(mode="w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.writer(csv_file, delimiter=";")
+        writer.writerow(["liczba_podprzedzialow", "liczba_watkow", "przyblizone_pi", "czas_obliczen_s"])
+
+        for num_intervals in INTERVAL_VALUES:
+            for num_threads in THREAD_COUNTS:
+                current_run += 1
+                print(
+                    f"[{current_run}/{total_runs}] Podprzedzialy: {num_intervals}, "
+                    f"Watki: {num_threads} ...",
+                    end=" ",
+                    flush=True,
+                )
+
+                completed = subprocess.run(
+                    [str(exe_path), str(num_intervals), str(num_threads)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+                if completed.returncode != 0:
+                    raise RuntimeError(
+                        f"Program zakonczyl sie kodem {completed.returncode} dla "
+                        f"podprzedzialow={num_intervals}, watkow={num_threads}.\n"
+                        f"STDERR:\n{completed.stderr}\nSTDOUT:\n{completed.stdout}"
+                    )
+
+                pi_value, elapsed_time = parse_program_output(
+                    completed.stdout, num_intervals, num_threads
+                )
+                writer.writerow([num_intervals, num_threads, f"{pi_value:.15f}", f"{elapsed_time:.6f}"])
+                csv_file.flush()
+
+                series_by_intervals[num_intervals].append((num_threads, elapsed_time))
+                print(f"PI={pi_value:.12f}, czas={elapsed_time:.6f} s")
+
+    return series_by_intervals
+
+
+def generate_chart(series_by_intervals: dict[int, list[tuple[int, float]]], chart_path: Path) -> None:
+    """Generuje i zapisuje wykres liniowy czasu obliczen w zaleznosci od liczby watkow."""
+    chart_path.parent.mkdir(parents=True, exist_ok=True)
+
+    plt.figure(figsize=(11, 6.5))
+
+    for num_intervals in INTERVAL_VALUES:
+        points = series_by_intervals[num_intervals]
+        threads = [p[0] for p in points]
+        times = [p[1] for p in points]
+        plt.plot(
+            threads,
+            times,
+            marker="o",
+            markersize=3.5,
+            linewidth=1.6,
+            label=f"{num_intervals:,} podprzedzialow".replace(",", " "),
+        )
+
+    plt.title("Czas obliczen liczby PI w zaleznosci od liczby watkow")
+    plt.xlabel("Liczba watkow")
+    plt.ylabel("Czas obliczen (s)")
+    plt.xlim(1, 50)
+    plt.xticks(range(1, 51, 2))
+    plt.grid(True, linestyle="--", alpha=0.6)
+    plt.legend(title="Liczba podprzedzialow")
+    plt.tight_layout()
+    plt.savefig(chart_path, dpi=150)
+    plt.close()
+
+
+def main() -> int:
+    """Glowny punkt wejscia skryptu benchmarkowego."""
+    project_root = Path(__file__).resolve().parent.parent
+    exe_path = project_root / "src" / "main.exe"
+    csv_path = project_root / "results" / "wyniki.csv"
+    chart_path = project_root / "results" / "wykres_wydajnosci.png"
+
+    if not exe_path.is_file():
+        print(f"Blad: nie znaleziono pliku wykonywalnego '{exe_path}'.", file=sys.stderr)
+        return 1
+
+    try:
+        series_by_intervals = run_benchmarks(exe_path, csv_path)
+        generate_chart(series_by_intervals, chart_path)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Blad podczas wykonywania testow: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"\nZapisano wyniki do: {csv_path}")
+    print(f"Zapisano wykres do: {chart_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------
+
+
+
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------
+--------------------------------------------------

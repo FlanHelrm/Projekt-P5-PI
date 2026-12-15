@@ -1,0 +1,14 @@
+# Pliki wykonywalne C++
+*.exe
+*.out
+
+# Pliki tymczasowe LaTeX
+*.aux
+*.log
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# Pliki Pythona
+__pycache__/
